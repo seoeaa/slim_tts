@@ -44,7 +44,11 @@ class _TtsScreenState extends State<TtsScreen> {
 
   Future<void> _checkAndInit() async {
     if (await TtsDownloader.isDownloaded()) {
-      _loadEngine();
+      await _loadEngine();
+      if (_tts == null) {
+        await TtsDownloader.deleteCorruptedFiles();
+        setState(() => _status = 'Файлы повреждены. Скачайте заново.');
+      }
     } else {
       setState(() {
         _status = 'Модели не загружены';
@@ -73,7 +77,7 @@ class _TtsScreenState extends State<TtsScreen> {
     } catch (e) {
       setState(() {
         _isDownloading = false;
-        _status = 'Ошибка загрузки: $e';
+        _status = 'Ошибка: файлы повреждены';
       });
     }
   }

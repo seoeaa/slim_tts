@@ -206,6 +206,18 @@ class TtsDownloader {
     return true;
   }
 
+  static Future<void> deleteCorruptedFiles() async {
+    final dir = await _ttsDir;
+    final onnxDir = Directory('$dir/onnx');
+    if (onnxDir.existsSync()) {
+      await onnxDir.delete(recursive: true);
+    }
+    final stateFile = await _stateFile;
+    if (stateFile.existsSync()) {
+      await stateFile.delete();
+    }
+  }
+
   static Future<String> ensureDownloaded(TtsProgressCallback onProgress) async {
     final dir = await _ttsDir;
     final onnxDir = Directory('$dir/onnx');
