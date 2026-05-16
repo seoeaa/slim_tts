@@ -2,8 +2,8 @@ import 'dart:io';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:dio/dio.dart';
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
-import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 const List<String> ttsLangs = [
@@ -26,6 +26,16 @@ const Map<String, String> ttsLangNames = {
 const List<String> voiceStyles = ['M1', 'M2', 'M3', 'M4', 'M5', 'F1', 'F2', 'F3', 'F4', 'F5'];
 
 const String _hfRepo = 'Supertone/supertonic-3';
+
+const Map<String, int> _expectedSizes = {
+  'onnx/duration_predictor.onnx': 62 * 1024 * 1024,
+  'onnx/text_encoder.onnx': 105 * 1024 * 1024,
+  'onnx/vector_estimator.onnx': 95 * 1024 * 1024,
+  'onnx/vocoder.onnx': 120 * 1024 * 1024,
+  'onnx/tts.json': 2048,
+  'onnx/unicode_indexer.json': 512 * 1024,
+};
+
 const List<String> _onnxModels = [
   'duration_predictor.onnx',
   'text_encoder.onnx',
@@ -138,6 +148,24 @@ String preprocessText(String text, String lang) {
 
 typedef TtsProgressCallback = void Function(double progress, String status);
 
+class _DownloadState {
+  final Map<String, int> fileBytes;
+  final Map<String, int> fileTotal;
+  _DownloadState(this.fileBytes, this.fileTotal);
+
+  Map<String, dynamic> toJson() => {
+    'fileBytes': fileBytes,
+    'fileTotal': fileTotal,
+  };
+
+  static _DownloadState fromJson(Map<String, dynamic> json) {
+    return _DownloadState(
+      (json['fileBytes'] as Map<String, dynamic>).map((k, v) => MapEntry(k, v as int)),
+      (json['fileTotal'] as Map<String, dynamic>?)?.map((k, v) => MapEntry(k, v as int)) ?? {},
+    );
+  }
+}
+
 class TtsDownloader {
   static Future<String> get _ttsDir async {
     final dir = await getApplicationDocumentsDirectory();
@@ -146,10 +174,34 @@ class TtsDownloader {
     return ttsDir.path;
   }
 
+  static Future<File> get _stateFile async {
+    final dir = await _ttsDir;
+    return File('$dir/_download_state.json');
+  }
+
+  static Future<_DownloadState> _loadState() async {
+    final file = await _stateFile;
+    if (!file.existsSync()) return _DownloadState({}, {});
+    try {
+      final json = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+      return _DownloadState.fromJson(json);
+    } catch (_) {
+      return _DownloadState({}, {});
+    }
+  }
+
+  static Future<void> _saveState(_DownloadState state) async {
+    final file = await _stateFile;
+    await file.writeAsString(jsonEncode(state.toJson()));
+  }
+
   static Future<bool> isDownloaded() async {
     final dir = await _ttsDir;
     for (final model in _onnxModels) {
-      if (!File('$dir/onnx/$model').existsSync()) return false;
+      final f = File('$dir/onnx/$model');
+      if (!f.existsSync()) return false;
+      final expected = _expectedSizes['onnx/$model'] ?? 0;
+      if (expected > 0 && f.lengthSync() < expected ~/ 2) return false;
     }
     return true;
   }
@@ -167,39 +219,105 @@ class TtsDownloader {
       for (final v in voiceStyles) 'voice_styles/$v.json',
     ];
 
-    int done = 0;
-    int total = allFiles.length;
+    final dio = Dio();
+    dio.options.connectTimeout = const Duration(seconds: 30);
+    dio.options.receiveTimeout = const Duration(minutes: 30);
+
+    var state = await _loadState();
+    int done = allFiles.where((f) {
+      final localFile = File('$dir/$f');
+      return localFile.existsSync() && localFile.lengthSync() > 100;
+    }).length;
+    final total = allFiles.length;
+
+    if (done == total) {
+      onProgress(1.0, 'Все модели загружены');
+      return dir;
+    }
 
     for (final file in allFiles) {
       final localPath = '$dir/$file';
       final localFile = File(localPath);
-      if (localFile.existsSync() && localFile.lengthSync() > 100) {
+      final parentDir = localFile.parent;
+      if (!parentDir.existsSync()) await parentDir.create(recursive: true);
+
+      final expectedSize = _expectedSizes[file] ?? 0;
+      final int minSize = expectedSize > 0 ? expectedSize ~/ 2 : 100;
+
+      if (localFile.existsSync() && localFile.lengthSync() >= minSize) {
         done++;
-        onProgress(done / total, 'Проверка $file');
+        onProgress(done / total, '✓ $file');
         continue;
       }
 
       final url = 'https://huggingface.co/$_hfRepo/resolve/main/$file';
-      onProgress(done / total, 'Скачивание $file');
+      int startByte = 0;
 
-      final response = await http.Client().send(http.Request('GET', Uri.parse(url)));
-      if (response.statusCode != 200) {
-        throw Exception('Failed to download $file: HTTP ${response.statusCode}');
+      if (localFile.existsSync() && localFile.lengthSync() > 0) {
+        startByte = localFile.lengthSync();
       }
 
-      final parentDir = File(localPath).parent;
-      if (!parentDir.existsSync()) await parentDir.create(recursive: true);
+      try {
+        final options = Options();
+        if (startByte > 0) {
+          options.headers = {'Range': 'bytes=$startByte-'};
+        }
 
-      final raf = await localFile.open(mode: FileMode.write);
-      await for (final chunk in response.stream) {
-        await raf.writeFrom(chunk);
+        late int fileTotal;
+        try {
+          final headResp = await dio.head(url);
+          fileTotal = int.tryParse(headResp.headers.value('content-length') ?? '') ?? expectedSize;
+        } catch (_) {
+          fileTotal = expectedSize;
+        }
+
+        if (startByte > 0 && startByte >= fileTotal && fileTotal > 0) {
+          done++;
+          onProgress(done / total, '✓ $file');
+          continue;
+        }
+
+        await dio.download(
+          url,
+          localPath,
+          options: Options(headers: startByte > 0 ? {'Range': 'bytes=$startByte-'} : null),
+          deleteOnError: false,
+          onReceiveProgress: (received, total) {
+            final currentBytes = startByte + received;
+            final overallProgress = (done + (total > 0 ? currentBytes / (startByte + total) : 0)) / allFiles.length;
+            final sizeStr = '${_fmtBytes(currentBytes)} / ${_fmtBytes(startByte + (total > 0 ? total : fileTotal))}';
+            onProgress(overallProgress.clamp(0.0, 0.99), '$file  $sizeStr');
+
+            state.fileBytes[file] = currentBytes;
+            state.fileTotal[file] = startByte + (total > 0 ? total : fileTotal);
+            _saveState(state);
+          },
+        );
+
+        done++;
+        state.fileBytes[file] = localFile.lengthSync();
+        state.fileTotal[file] = localFile.lengthSync();
+        await _saveState(state);
+        onProgress(done / total, '✓ $file');
+      } on DioException catch (e) {
+        if (e.type == DioExceptionType.connectionError || e.type == DioExceptionType.receiveTimeout) {
+          state.fileBytes[file] = localFile.existsSync() ? localFile.lengthSync() : 0;
+          await _saveState(state);
+          throw Exception('Нет связи. Прогресс сохранён — нажмите «Повторить».');
+        }
+        rethrow;
       }
-      await raf.close();
-      done++;
-      onProgress(done / total, 'Скачано $file');
     }
 
+    await (await _stateFile).delete().catchError((_) => File(''));
+    onProgress(1.0, 'Все модели загружены');
     return dir;
+  }
+
+  static String _fmtBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 }
 

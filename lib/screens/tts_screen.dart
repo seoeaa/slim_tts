@@ -16,16 +16,15 @@ class _TtsScreenState extends State<TtsScreen> {
 
   TextToSpeech? _tts;
   Style? _style;
-  bool _isLoading = false;
+  bool _isDownloading = false;
   bool _isGenerating = false;
   bool _isPlaying = false;
   String _status = '';
-  double _downloadProgress = 0;
+  double _progress = 0;
   String _selectedVoice = 'M1';
   String _selectedLang = 'en';
   int _totalSteps = 8;
   double _speed = 1.05;
-  String? _lastFilePath;
 
   @override
   void initState() {
@@ -40,35 +39,72 @@ class _TtsScreenState extends State<TtsScreen> {
         }
       });
     });
-    _initTts();
+    _checkAndInit();
   }
 
-  Future<void> _initTts() async {
+  Future<void> _checkAndInit() async {
+    if (await TtsDownloader.isDownloaded()) {
+      _loadEngine();
+    } else {
+      setState(() {
+        _status = 'Модели не загружены';
+      });
+    }
+  }
+
+  Future<void> _loadEngine() async {
     setState(() {
-      _isLoading = true;
-      _status = 'Проверка моделей...';
+      _isDownloading = true;
+      _status = 'Загрузка ONNX сессий...';
+    });
+
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final ttsDir = '${dir.path}/tts';
+
+      _tts = await loadTextToSpeech(ttsDir);
+      _style = await loadVoiceStyle(ttsDir, _selectedVoice);
+
+      setState(() {
+        _isDownloading = false;
+        _status = 'Готово';
+        _progress = 1.0;
+      });
+    } catch (e) {
+      setState(() {
+        _isDownloading = false;
+        _status = 'Ошибка загрузки: $e';
+      });
+    }
+  }
+
+  Future<void> _startDownload() async {
+    setState(() {
+      _isDownloading = true;
+      _status = 'Подготовка...';
+      _progress = 0;
     });
 
     try {
       final dir = await TtsDownloader.ensureDownloaded((progress, status) {
+        if (!mounted) return;
         setState(() {
-          _downloadProgress = progress;
+          _progress = progress;
           _status = status;
         });
       });
-
-      setState(() => _status = 'Загрузка ONNX сессий...');
 
       _tts = await loadTextToSpeech(dir);
       _style = await loadVoiceStyle(dir, _selectedVoice);
 
       setState(() {
-        _isLoading = false;
+        _isDownloading = false;
         _status = 'Готово';
+        _progress = 1.0;
       });
     } catch (e) {
       setState(() {
-        _isLoading = false;
+        _isDownloading = false;
         _status = 'Ошибка: $e';
       });
     }
@@ -104,7 +140,6 @@ class _TtsScreenState extends State<TtsScreen> {
 
       setState(() {
         _isGenerating = false;
-        _lastFilePath = outputPath;
         _status = 'Воспроизведение ${duration[0].toStringAsFixed(1)}с...';
       });
 
@@ -121,28 +156,22 @@ class _TtsScreenState extends State<TtsScreen> {
   Future<void> _changeVoice(String voice) async {
     setState(() {
       _selectedVoice = voice;
-      _isLoading = true;
       _status = 'Загрузка голоса $voice...';
     });
 
     try {
-      final dir = await TtsDownloader.ensureDownloaded((p, s) {});
-      _style = await loadVoiceStyle(dir, voice);
-      setState(() {
-        _isLoading = false;
-        _status = 'Голос $voice загружен';
-      });
+      final dir = await getApplicationDocumentsDirectory();
+      _style = await loadVoiceStyle('${dir.path}/tts', voice);
+      setState(() => _status = 'Голос $voice загружен');
     } catch (e) {
-      setState(() {
-        _isLoading = false;
-        _status = 'Ошибка загрузки голоса: $e';
-      });
+      setState(() => _status = 'Ошибка: $e');
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final busy = _isLoading || _isGenerating;
+    final engineReady = _tts != null && _style != null;
+    final busy = _isDownloading || _isGenerating;
 
     return Scaffold(
       backgroundColor: const Color(0xFFFAFAFA),
@@ -158,62 +187,95 @@ class _TtsScreenState extends State<TtsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (_status.isNotEmpty) _StatusBanner(status: _status, isLoading: busy, progress: _downloadProgress),
-              const SizedBox(height: 12),
-              _VoiceSelector(selected: _selectedVoice, onChanged: busy ? null : _changeVoice),
-              const SizedBox(height: 12),
-              _LangSelector(selected: _selectedLang, onChanged: busy ? null : (v) => setState(() => _selectedLang = v)),
-              const SizedBox(height: 12),
-              Container(
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.grey[200]!),
+              if (_status.isNotEmpty)
+                _StatusBanner(
+                  status: _status,
+                  isLoading: busy,
+                  progress: _progress,
                 ),
-                padding: const EdgeInsets.all(16),
-                child: TextField(
-                  controller: _textController,
-                  maxLines: 6,
-                  enabled: !busy,
-                  decoration: InputDecoration.collapsed(
-                    hintText: 'Введите текст для озвучки...',
-                    hintStyle: TextStyle(color: Colors.grey[400]),
+              if (!engineReady && !_isDownloading) ...[
+                const SizedBox(height: 32),
+                Icon(Icons.cloud_download_outlined, size: 64, color: Colors.grey[400]),
+                const SizedBox(height: 16),
+                Text(
+                  'Модели Supertonic 3\n~400 МБ',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 16, color: Colors.grey[600]),
+                ),
+                const SizedBox(height: 24),
+                SizedBox(
+                  width: double.infinity,
+                  height: 52,
+                  child: ElevatedButton.icon(
+                    onPressed: _startDownload,
+                    icon: const Icon(Icons.download),
+                    label: const Text('Скачать модели', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF1A1A2E),
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      elevation: 0,
+                    ),
                   ),
-                  style: const TextStyle(fontSize: 16, height: 1.5),
                 ),
-              ),
-              const SizedBox(height: 12),
-              _ParamSlider(label: 'Шаги денойзинга', value: _totalSteps.toDouble(), min: 1, max: 20, divisions: 19, enabled: !busy, onChanged: (v) => setState(() => _totalSteps = v.toInt())),
-              _ParamSlider(label: 'Скорость', value: _speed, min: 0.5, max: 2.0, divisions: 30, enabled: !busy, onChanged: (v) => setState(() => _speed = v)),
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  onPressed: busy
-                      ? null
-                      : _isPlaying
-                          ? () async { await _audioPlayer.stop(); setState(() => _status = 'Готово'); }
-                          : _generate,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF1A1A2E),
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                    disabledBackgroundColor: Colors.grey[300],
-                    elevation: 0,
+              ],
+              if (engineReady) ...[
+                const SizedBox(height: 12),
+                _VoiceSelector(selected: _selectedVoice, onChanged: busy ? null : _changeVoice),
+                const SizedBox(height: 12),
+                _LangSelector(selected: _selectedLang, onChanged: busy ? null : (v) => setState(() => _selectedLang = v)),
+                const SizedBox(height: 12),
+                Container(
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.grey[200]!),
                   ),
-                  child: _isGenerating
-                      ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white))
-                      : Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(_isPlaying ? Icons.stop : Icons.play_arrow),
-                            const SizedBox(width: 8),
-                            Text(_isPlaying ? 'Остановить' : 'Озвучить', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
-                          ],
-                        ),
+                  padding: const EdgeInsets.all(16),
+                  child: TextField(
+                    controller: _textController,
+                    maxLines: 6,
+                    enabled: !busy,
+                    decoration: InputDecoration.collapsed(
+                      hintText: 'Введите текст для озвучки...',
+                      hintStyle: TextStyle(color: Colors.grey[400]),
+                    ),
+                    style: const TextStyle(fontSize: 16, height: 1.5),
+                  ),
                 ),
-              ),
+                const SizedBox(height: 12),
+                _ParamSlider(label: 'Шаги денойзинга', value: _totalSteps.toDouble(), min: 1, max: 20, divisions: 19, enabled: !busy, onChanged: (v) => setState(() => _totalSteps = v.toInt())),
+                _ParamSlider(label: 'Скорость', value: _speed, min: 0.5, max: 2.0, divisions: 30, enabled: !busy, onChanged: (v) => setState(() => _speed = v)),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  height: 52,
+                  child: ElevatedButton(
+                    onPressed: busy
+                        ? null
+                        : _isPlaying
+                            ? () async { await _audioPlayer.stop(); setState(() => _status = 'Готово'); }
+                            : _generate,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF1A1A2E),
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      disabledBackgroundColor: Colors.grey[300],
+                      elevation: 0,
+                    ),
+                    child: _isGenerating
+                        ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white))
+                        : Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(_isPlaying ? Icons.stop : Icons.play_arrow),
+                              const SizedBox(width: 8),
+                              Text(_isPlaying ? 'Остановить' : 'Озвучить', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                            ],
+                          ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -237,7 +299,7 @@ class _StatusBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isError = status.startsWith('Ошибка');
+    final isError = status.startsWith('Ошибка') || status.startsWith('Нет связи');
     final color = isLoading ? Colors.blue : isError ? Colors.red : Colors.green;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -246,18 +308,34 @@ class _StatusBanner extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: color.withValues(alpha: 0.3)),
       ),
-      child: Row(
+      child: Column(
         children: [
-          if (isLoading) ...[
-            SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: color)),
-            const SizedBox(width: 10),
-          ] else ...[
-            Icon(isError ? Icons.error_outline : Icons.check_circle_outline, size: 18, color: color),
-            const SizedBox(width: 8),
+          Row(
+            children: [
+              if (isLoading) ...[
+                SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: color)),
+                const SizedBox(width: 10),
+              ] else ...[
+                Icon(isError ? Icons.error_outline : Icons.check_circle_outline, size: 18, color: color),
+                const SizedBox(width: 8),
+              ],
+              Expanded(child: Text(status, style: TextStyle(color: color.withValues(alpha: 0.9), fontSize: 13))),
+              if (isLoading && progress > 0)
+                Text('${(progress * 100).toStringAsFixed(0)}%', style: TextStyle(color: color, fontSize: 13, fontWeight: FontWeight.w600)),
+            ],
+          ),
+          if (isLoading && progress > 0 && progress < 1) ...[
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: progress,
+                backgroundColor: color.withValues(alpha: 0.15),
+                color: color,
+                minHeight: 6,
+              ),
+            ),
           ],
-          Expanded(child: Text(status, style: TextStyle(color: color.withValues(alpha: 0.9), fontSize: 13))),
-          if (isLoading && progress > 0 && progress < 1)
-            Text('${(progress * 100).toStringAsFixed(0)}%', style: TextStyle(color: color, fontSize: 13, fontWeight: FontWeight.w600)),
         ],
       ),
     );
